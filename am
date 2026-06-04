@@ -51,7 +51,8 @@ Commands:
  ls [NAME/OPTION]      List alias
  edit [NAME] [COMMAND] Edit alias
  rm NAME               Remove alias
- import [URL]          Import aliases from URL"
+ import [URL]          Import alias from URL
+ export [URL]          Export alias to URL (WIP)"
 }
 
 cmd_detection() {
@@ -192,9 +193,9 @@ delete_alias(){
 	. $shrc
 }
 
-import_aliases() {
+import_alias() {
 	local url="${2:-https://gist.github.com/andrexandre/eee55b8b0c321c23ea62fec037ca430b/raw/.zshrc}"
-	echo "Importing aliases and functions from $url..."
+	echo "Importing alias and functions from $url..."
 	local temp_file=$(mktemp)
 	if ! curl -sL "$url" > "$temp_file"; then
 		echo "Failed to fetch from URL."
@@ -204,7 +205,7 @@ import_aliases() {
 	
 	local count=0
 
-	# Import aliases
+	# Import alias
 	while IFS= read -r line; do
 		[ -z "$line" ] && continue
 		line=$(echo "$line" | sed -e 's/^[ \t]*//')
@@ -229,6 +230,22 @@ import_aliases() {
 	rm -f "$temp_file"
 	. "$shrc" 2>/dev/null || true
 	echo "${count} alias imported"
+}
+
+export_alias() {
+	if ! command -v gh &> /dev/null; then
+		echo "GitHub CLI not found. Installing..."
+		curl -fsSL https://gh.io/copilot-install | bash
+		echo "Authenticate using 'gh auth login' and run the export command again in a new terminal"
+		return
+	fi
+	if ! gh auth status >/dev/null 2>&1; then
+		echo "You are not authenticated. Running gh auth login..."
+		gh auth login
+	fi
+	echo "Exporting alias and functions to GitHub Gist WIP"
+	# curl -O https://gist.github.com/andrexandre/eee55b8b0c321c23ea62fec037ca430b/raw/.zshrc
+	# gh gist edit eee55b8b0c321c23ea62fec037ca430b --filename .zshrc .zshrc
 }
 
 setup_am() {
@@ -290,7 +307,10 @@ case "$1" in
 		delete_alias "$@"
 		;;
 	import)
-		import_aliases "$@"
+		import_alias "$@"
+		;;
+	export)
+		export_alias "$@"
 		;;
 	setup)
 		setup_am "$@"
