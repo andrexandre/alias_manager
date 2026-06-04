@@ -1,14 +1,14 @@
 #!/bin/bash
 
 if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-	shrc=$HOME/.bashrc
+	shrc="$HOME/.bashrc"
 else
     script_shell_used=$(ps -cp "$$" -o command="")
     terminal_shell_used=$(ps -cp "$PPID" -o command="")
     # if the shell that the script is using is not the same as the one
     # terminal is using, run the script with the terminal's shell
     [ "$script_shell_used" != "$terminal_shell_used" ] && exec "$terminal_shell_used" "$0" "$@"
-	shrc=$HOME/."$terminal_shell_used"rc
+	shrc="$HOME/."$terminal_shell_used"rc"
 fi
 [ -d "$HOME/.local/bin" ] || mkdir -p "$HOME/.local/bin"
 if ! echo "$PATH" | grep -q "$HOME/.local/bin" || \
@@ -17,6 +17,7 @@ if ! echo "$PATH" | grep -q "$HOME/.local/bin" || \
 	echo '[[ ":$PATH:" != *":$HOME/.local/bin:"* ]] && export PATH="$HOME/.local/bin:$PATH"' >> $shrc
 fi
 . $shrc
+shopt -s expand_aliases 2>/dev/null || true
 
 blue=27
 yellow=220
@@ -49,7 +50,8 @@ Commands:
  add NAME [COMMAND]    Create alias
  ls [NAME/OPTION]      List alias
  edit [NAME] [COMMAND] Edit alias
- rm NAME               Remove alias"
+ rm NAME               Remove alias
+ import [URL]          Import aliases from URL"
 }
 
 cmd_detection() {
@@ -58,18 +60,19 @@ cmd_detection() {
 		*"not found"*)
 			echo "not found"
 			;;
-		*"an alias for"*)
+		*"an alias for"*|*"aliased to"*)
 			echo "alias"
 			;;
-		*"shell function"*)
+		*"shell function"*|*"is a function"*)
 			echo "function"
 			;;
 		*"builtin"*|*"/"*)
-			type "$2" >&2
+			# type "$2" >&2
+			echo "builtin"
 			exit 1
 			;;
 		*)
-			echo "What is that" >&2
+			echo "unknown"
 			exit 1
 			;;
 	esac
@@ -92,12 +95,17 @@ create_alias(){
 		if [ -z "$3" ]; then
 			alias_command=$(gum input --placeholder "Alias '$2' will execute...")
 			[ -z "$alias_command" ] && return
-			echo "alias $alias_name='$alias_command'" >> $shrc
+			echo "alias $alias_name='$alias_command'" >> "$shrc"
 		else
 			shift 2
-			echo "alias $alias_name='$@'" >> $shrc
+			if [[ "$1" == \'*\' || "$1" == \"*\" ]] && [ "$#" -eq 1 ]; then
+				echo "alias $alias_name=$1" >> "$shrc"
+			else
+				echo "alias $alias_name='$@'" >> "$shrc"
+			fi
 		fi
-		. $shrc
+		# Ensure it sources safely
+		. "$shrc" 2>/dev/null || true
 	fi
 }
 
@@ -109,7 +117,12 @@ read_alias(){
 	fi
 	if [ "$2" = "-a" ]; then
 		alias
-		declare -f
+		(
+			for f in $(awk '/^[a-zA-Z_][a-zA-Z0-9_]*\s*\(\)/ { sub(/\s*\(\).*/, ""); print }' "$0"); do
+				unset -f "$f"
+			done
+			declare -f
+		)
 		return
 	fi
 	if [ "$2" = "-f" ]; then
@@ -179,6 +192,45 @@ delete_alias(){
 	. $shrc
 }
 
+import_aliases() {
+	local url="${2:-https://gist.github.com/andrexandre/eee55b8b0c321c23ea62fec037ca430b/raw/.zshrc}"
+	echo "Importing aliases and functions from $url..."
+	local temp_file=$(mktemp)
+	if ! curl -sL "$url" > "$temp_file"; then
+		echo "Failed to fetch from URL."
+		rm -f "$temp_file"
+		return 1
+	fi
+	
+	local count=0
+
+	# Import aliases
+	while IFS= read -r line; do
+		[ -z "$line" ] && continue
+		line=$(echo "$line" | sed -e 's/^[ \t]*//')
+		alias_name=$(echo "$line" | sed -E "s/^alias ([^=]+)=.*/\1/")
+		alias_command=$(echo "$line" | sed -E "s/^alias [^=]+=(.*)/\1/")
+		
+		if [ "$(cmd_detection "add" "$alias_name")" = "not found" ]; then
+			create_alias "add" "$alias_name" "$alias_command" >/dev/null 2>&1
+			count=$((count + 1))
+		fi
+	done <<< "$(grep -E '^[ \t]*alias ' "$temp_file")"
+
+	# Import functions using the functions from am to check duplicates
+	while IFS= read -r func_name; do
+		[ -z "$func_name" ] && continue
+		if [ "$(cmd_detection "import" "$func_name")" = "not found" ]; then
+			sed -n "/^${func_name}\s*()/,/^}/p" "$temp_file" >> "$shrc"
+			count=$((count + 1))
+		fi
+	done <<< "$(awk '/^[a-zA-Z_][a-zA-Z0-9_]*\s*\(\)/ { sub(/\s*\(\).*/, ""); print }' "$temp_file")"
+
+	rm -f "$temp_file"
+	. "$shrc" 2>/dev/null || true
+	echo "${count} alias imported"
+}
+
 setup_am() {
 	if [ -f $HOME/.local/bin/am ]; then
 		gum confirm "Do you want to remove alias manager?" || return
@@ -236,6 +288,9 @@ case "$1" in
 		;;
 	rm)
 		delete_alias "$@"
+		;;
+	import)
+		import_aliases "$@"
 		;;
 	setup)
 		setup_am "$@"
