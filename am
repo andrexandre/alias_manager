@@ -56,27 +56,16 @@ Commands:
 }
 
 cmd_detection() {
-	result_text=$(type "$2" 2>&1)
-	case $result_text in
-		*"not found"*)
-			echo "not found"
-			;;
-		*"an alias for"*|*"aliased to"*)
-			echo "alias"
-			;;
-		*"shell function"*|*"is a function"*)
-			echo "function"
-			;;
-		*"builtin"*|*"/"*)
-			# type "$2" >&2
-			echo "builtin"
-			exit 1
-			;;
-		*)
-			echo "unknown"
-			exit 1
-			;;
-	esac
+	if alias "$2" &> /dev/null; then
+		echo "alias"
+	elif declare -F "$2" &> /dev/null; then
+		echo "function"
+	elif command -v "$2" &> /dev/null; then
+		command -v "$2" >&2
+		exit 1
+	else
+		echo "not found"
+	fi
 }
 
 create_alias(){
@@ -87,7 +76,7 @@ create_alias(){
 	result_type=$(cmd_detection "$@")
 	if [ "$result_type" = "alias" ]; then
 		echo alias already exists:
-		command -v "$2"
+		alias "$2"
 	elif [ "$result_type" = "function" ]; then
 		echo function already exists:
 		which "$2"
@@ -136,7 +125,7 @@ read_alias(){
 		return 1
 	fi
 	if [ "$result_type" = "alias" ]; then
-		command -v "$2"
+		alias "$2"
 	elif [ "$result_type" = "function" ]; then
 		which "$2"
 	fi
@@ -155,14 +144,16 @@ update_alias(){
 	fi
 	if [ "$result_type" = "alias" ]; then
 		if [ -z "$3" ]; then
-			alias_old_command=$(grep -oP "alias $2='[^']*'" $shrc | sed "s/alias $2='//; s/'$//")
-			alias_command=$(echo $alias_old_command | gum input --placeholder "$alias_old_command")
+			alias_old_command=$(grep -oP "^alias $2='[^']*'" "$shrc" | sed "s/alias $2='//; s/'$//")
+			alias_command=$(gum input --value "$alias_old_command" --placeholder "$alias_old_command" </dev/tty)
 			[ -z "$alias_command" ] && return
-			sed -i "/alias $2=/c\alias $2='$alias_command'" $shrc
+			sed -i "/^alias $2=/c\alias $2='$alias_command'" "$shrc"
 		else
-			sed -i "/alias $2=/c\alias $2='$3'" $shrc
+			alias_name=$2
+			shift 2
+			sed -i "/^alias $alias_name=/c\alias $alias_name='$@'" "$shrc"
 		fi
-		. $shrc
+		. "$shrc"
 	elif [ "$result_type" = "function" ]; then
 		echo "Use 'am edit' to edit functions"
 		# if [ "$3" ]; then
