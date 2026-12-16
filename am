@@ -52,7 +52,8 @@ Commands:
  edit [NAME] [COMMAND] Edit alias
  rm NAME               Remove alias
  import [URL]          Import alias from URL
- export [URL]          Export alias to URL (WIP)"
+ export [GIST_ID/URL]   Export aliases/functions to a gist (needs gh)
+                       --force: allow lines that look like secrets"
 }
 
 cmd_detection() {
@@ -223,20 +224,226 @@ import_alias() {
 	echo "${count} alias imported"
 }
 
+# Default gist and file for export (the same gist 'import' reads from)
+EXPORT_DEFAULT_GIST=eee55b8b0c321c23ea62fec037ca430b
+EXPORT_DEFAULT_FILE=.zshrc
+
+# Writes "RCLINE<TAB>text" for every alias line and every top-level function of
+# the rc file. A function ends at the closing brace that balances its opening
+# brace (indented or not); braces inside quotes, comments and here-documents are
+# ignored. If a function never closes, nothing is written and the exit status is 3.
+extract_managed() {
+	awk '
+	function strip(s) {
+		gsub(/\\./, "", s); gsub(/\047[^\047]*\047/, "", s); gsub(/"[^"]*"/, "", s)
+		sub(/[ \t]#.*$/, "", s)
+		return s
+	}
+	function count(s,   t, o, c) {
+		t = strip(s); o = gsub(/\{/, "", t); c = gsub(/\}/, "", t)
+		depth += o - c
+		if (o > 0) seen = 1
+	}
+	function heredoc(s,   w) {
+		if (s ~ /<<</ || !match(s, /<<-?[ \t]*[\047"\\]?[A-Za-z_][A-Za-z0-9_]*/)) return
+		w = substr(s, RSTART, RLENGTH)
+		hd_tabs = (w ~ /^<<-/)
+		sub(/^<<-?[ \t]*[\047"\\]?/, "", w)
+		hd = w
+	}
+	function flush(   i) {
+		for (i = 1; i <= nb; i++) print bn[i] "\t" bt[i]
+		nb = 0; infn = 0
+	}
+	{
+		if (infn) {
+			nb++; bn[nb] = NR; bt[nb] = $0
+			if (hd != "") {
+				l = $0; if (hd_tabs) sub(/^\t+/, "", l)
+				if (l == hd) hd = ""
+				next
+			}
+			if ($0 ~ /^[ \t]*#/) next
+			if (wait) {
+				if ($0 ~ /^[ \t]*\{/) wait = 0
+				else { nb = 0; infn = 0; wait = 0; next }   # not a brace function: ignore
+			}
+			count($0); heredoc($0)
+			if (seen && depth <= 0) flush()
+			next
+		}
+		if ($0 ~ /^[ \t]*alias[ \t]+[^= \t]+=/) { print NR "\t" $0; next }
+		if ($0 ~ /^[a-zA-Z_][a-zA-Z0-9_]*[ \t]*\(\)/) {
+			infn = 1; nb = 1; bn[1] = NR; bt[1] = $0; depth = 0; seen = 0; hd = ""; wait = 0
+			fname = $0; sub(/[ \t]*\(\).*/, "", fname); fline = NR
+			count($0); heredoc($0)
+			if (seen && depth <= 0) { flush(); next }
+			if (!seen) wait = 1
+			if (wait) {
+				# brace may be on the next line; if it is not on this one, wait for it
+			}
+		}
+	}
+	END {
+		if (infn) {
+			printf "function %s (rc line %d) has no closing brace\n", fname, fline > "/dev/stderr"
+			exit 3
+		}
+	}
+	' "$1"
+}
+
+# One pass over the text of the lines (file $1, one rc line per line, alias name
+# already removed). Prints "INDEX reason" for each suspicious line (INDEX = line
+# number in file $1). Values are never printed. Blocking reasons start with "B ",
+# warnings with "W ".
+secret_hits() {
+	local f="$1" q="[\"']"
+	grep -nE 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{15,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}' "$f" | sed -E 's/^([0-9]+):.*/\1 B known token format/'
+	grep -niE -- '-----BEGIN [A-Z ]*PRIVATE KEY' "$f" | sed -E 's/^([0-9]+):.*/\1 B private key/'
+	grep -niE 'bearer[[:space:]]+[A-Za-z0-9._~+/=-]{16,}|authorization[:=][[:space:]]*.?[A-Za-z]+[[:space:]]+[A-Za-z0-9+/=._-]{12,}' "$f" | sed -E 's/^([0-9]+):.*/\1 B authorization header/'
+	grep -niE "((^|[^A-Za-z])pass(word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)[A-Za-z0-9_]*[[:space:]]*[=:][[:space:]]*$q?[^[:space:]\"'\$]{4,}" "$f" | sed -E 's/^([0-9]+):.*/\1 B password, token or key assignment/'
+	grep -niE "(^|[[:space:]])--(token|password|passwd|pass|passphrase|secret|api-?key|access-?token|auth-?token)[[:space:]]+$q?[^[:space:]\"'\$-]" "$f" | sed -E 's/^([0-9]+):.*/\1 B secret passed as an option value/'
+	grep -nE "(mysql|mysqldump|mysqladmin|mariadb)[^|;&]*[[:space:]]-p[^[:space:]]" "$f" | sed -E 's/^([0-9]+):.*/\1 B password after -p/'
+	grep -nE "sshpass[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*-p[[:space:]]*$q?[^[:space:]\"'\$]" "$f" | sed -E 's/^([0-9]+):.*/\1 B sshpass password/'
+	grep -nE "(curl|wget|http|https|xh)[[:space:]]([^|;&]*[[:space:]])?(-u|--user|--proxy-user)[[:space:]=]+$q?[^[:space:]:\"'\$]+:[^[:space:]\"'\$]" "$f" | sed -E 's/^([0-9]+):.*/\1 B user:password on the command line/'
+	grep -nE "://[^[:space:]/@:]+:[^[:space:]/@\$][^[:space:]/@]*@" "$f" | sed -E 's/^([0-9]+):.*/\1 B user:password in a URL/'
+	# export VAR=<20+ chars with letters and digits> (value taken after the first =)
+	grep -noE "(^|[[:space:]])export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=$q?[A-Za-z0-9+/_=.-]{20,}" "$f" \
+		| sed -E "s/^([0-9]+):[^=]*=[\"']?/\1:/" \
+		| grep -E '^[0-9]+:[^/.]' | grep -E '^[0-9]+:.*[0-9]' | grep -E '^[0-9]+:.*[A-Za-z]' \
+		| sed -E 's/^([0-9]+):.*/\1 B long random value in export/'
+	# long random-looking strings anywhere (warning only; skips plain hex such as git shas)
+	grep -noE '[A-Za-z0-9+_=-]{24,}' "$f" | grep -E '^[0-9]+:.*[0-9]' | grep -E '^[0-9]+:.*[A-Za-z]' \
+		| grep -vE '^[0-9]+:[0-9a-fA-F]+$' | sed -E 's/^([0-9]+):.*/\1 W long random string/'
+}
+
+# $1 numbered rc-line file (RCLINE<TAB>text); prints findings with the rc file's own line numbers.
+# Exit status 0 if anything blocking was found, 2 if only warnings, 1 if clean.
+scan_secrets() {
+	local nums="$1.nums" body="$1.body"
+	cut -f1 "$1" > "$nums"
+	cut -f2- "$1" | sed -E 's/^[[:space:]]*alias[[:space:]]+[^= ]+=//' > "$body"
+	secret_hits "$body" | sort -n | uniq | awk '
+		NR == FNR { rcl[FNR] = $0; next }
+		{
+			i = $1; kind = $2; $1 = ""; $2 = ""; sub(/^  /, "")
+			if (kind == "B") { print "  line " rcl[i] ": " $0; blocked = 1 }
+			else { print "  line " rcl[i] ": " $0 " (warning)"; warned = 1 }
+		}
+		END { exit blocked ? 0 : (warned ? 2 : 1) }
+	' "$nums" -
+}
+
 export_alias() {
-	if ! command -v gh &> /dev/null; then
-		echo "GitHub CLI not found. Installing..."
-		curl -fsSL https://gh.io/copilot-install | bash
-		echo "Authenticate using 'gh auth login' and run the export command again in a new terminal"
-		return
+	local tmp rc
+	tmp=$(mktemp -d) || { echo "Could not create a temporary folder."; return 1; }
+	trap "rm -rf '$tmp'; exit 130" INT TERM HUP
+	trap "rm -rf '$tmp'" EXIT
+	export_alias_run "$tmp" "$@"
+	rc=$?
+	trap - INT TERM HUP EXIT
+	rm -rf "$tmp"
+	return $rc
+}
+
+export_alias_run() {
+	local tmp="$1" gist_id="" gist_file="$EXPORT_DEFAULT_FILE" force=0 arg ans backup_dir backup extract_rc
+	shift 2   # tmp, "export"
+	for arg in "$@"; do
+		case "$arg" in
+			--force) force=1 ;;
+			-*) echo "Unknown option: $arg"; echo "Usage: am export [GIST_ID or URL] [--force]"; return 1 ;;
+			*) gist_id="$arg" ;;
+		esac
+	done
+	if [ -z "$gist_id" ]; then
+		gist_id="$EXPORT_DEFAULT_GIST"
+	else
+		gist_id=$(printf '%s\n' "${gist_id%%[?#]*}" | tr '/' '\n' | grep -Em1 '^[0-9a-fA-F]{20,40}$')
+		if [ -z "$gist_id" ]; then
+			echo "Invalid gist id: it should be 20-40 hex characters (or a gist URL)"
+			return 1
+		fi
+	fi
+
+	# 1. gh installed and logged in
+	if ! command -v gh >/dev/null 2>&1; then
+		echo "GitHub CLI (gh) is not installed. Install it from https://cli.github.com and run 'gh auth login'."
+		return 1
 	fi
 	if ! gh auth status >/dev/null 2>&1; then
-		echo "You are not authenticated. Running gh auth login..."
-		gh auth login
+		echo "GitHub CLI is not logged in. Run 'gh auth login' first, then try again."
+		return 1
 	fi
-	echo "Exporting alias and functions to GitHub Gist WIP"
-	# curl -O https://gist.github.com/andrexandre/eee55b8b0c321c23ea62fec037ca430b/raw/.zshrc
-	# gh gist edit eee55b8b0c321c23ea62fec037ca430b --filename .zshrc .zshrc
+
+	# What would be uploaded: only aliases and functions
+	if [ ! -f "$shrc" ]; then echo "Shell rc file not found: $shrc"; return 1; fi
+	extract_managed "$shrc" > "$tmp/managed.num" 2> "$tmp/extract.err"
+	extract_rc=$?
+	if [ "$extract_rc" -ne 0 ]; then
+		echo "Export stopped, nothing was uploaded: $(cat "$tmp/extract.err")"
+		echo "Check the closing brace in $shrc and try again."
+		return 1
+	fi
+	if [ ! -s "$tmp/managed.num" ]; then
+		echo "No aliases or functions found in $shrc. Nothing to export."
+		return 1
+	fi
+	cut -f2- "$tmp/managed.num" > "$tmp/managed.txt"
+	{ echo "#My custom aliases"; cat "$tmp/managed.txt"; } > "$tmp/new.txt"
+
+	# 2. secrets
+	scan_secrets "$tmp/managed.num" > "$tmp/secrets.txt"
+	case $? in
+		0)	if [ "$force" -eq 1 ]; then
+				echo "WARNING: these lines of $shrc look like secrets and will be uploaded because of --force:"
+				cat "$tmp/secrets.txt"
+			else
+				echo "Export blocked: these lines of $shrc look like secrets (values hidden):"
+				cat "$tmp/secrets.txt"
+				echo "Remove them from your aliases/functions, or use --force to export anyway."
+				return 1
+			fi ;;
+		2)	echo "Warning: these lines of $shrc may contain a long random value:"
+			cat "$tmp/secrets.txt" ;;
+	esac
+
+	# 3. current gist content, diff, confirmation
+	if ! gh gist view "$gist_id" -f "$gist_file" --raw > "$tmp/current.txt" 2> "$tmp/err.txt"; then
+		echo "Could not read $gist_file from gist $gist_id; nothing was uploaded."
+		cat "$tmp/err.txt"
+		return 1
+	fi
+	diff -u --label "gist:$gist_file" --label "local aliases" "$tmp/current.txt" "$tmp/new.txt" > "$tmp/diff.txt"
+	case $? in
+		0) echo "Gist is already up to date. Nothing to export."; return 0 ;;
+		1) cat "$tmp/diff.txt" ;;
+		*) echo "Could not compare with the gist; nothing was uploaded."; return 1 ;;
+	esac
+	printf 'Upload this to gist %s (%s)? [y/N] ' "$gist_id" "$gist_file" >&2
+	ans=""
+	read -r ans || ans=""
+	case "$ans" in
+		y|Y|yes|YES|Yes) ;;
+		*) echo "Cancelled. Nothing was uploaded."; return 1 ;;
+	esac
+
+	# 4. timestamped backup of the current gist content
+	backup_dir="$HOME/.local/share/alias_manager/backups"
+	backup="$backup_dir/${gist_id}_${gist_file#.}_$(date +%Y%m%d-%H%M%S)-$$.bak"
+	if ! mkdir -p "$backup_dir" 2>/dev/null || ! cp "$tmp/current.txt" "$backup" 2>/dev/null; then
+		echo "Could not save a backup in $backup_dir; nothing was uploaded."
+		return 1
+	fi
+	echo "Backup of current gist saved to $backup"
+
+	# 5. upload
+	if ! gh gist edit "$gist_id" -f "$gist_file" "$tmp/new.txt"; then
+		echo "Upload failed; the gist was not changed. Backup is at $backup"
+		return 1
+	fi
+	echo "Exported $(grep -c . "$tmp/managed.txt") lines of aliases/functions to gist $gist_id ($gist_file)"
 }
 
 setup_am() {
